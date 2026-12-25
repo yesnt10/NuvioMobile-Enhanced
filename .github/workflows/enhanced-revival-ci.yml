@@ -1,4 +1,4 @@
-name: Enhanced Revival CI
+name: Enhanced Beta CI
 on:
   push:
     branches: [revival]
@@ -10,9 +10,11 @@ concurrency:
   cancel-in-progress: true
 jobs:
   android:
-    name: Full Android debug APK
+    name: Full Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
+    outputs:
+      signed: ${{ steps.config.outputs.signed }}
     steps:
       - name: Fetch exact commit without initializing submodules
         run: |
@@ -29,12 +31,42 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v6
-      - name: Build full debug APK
-        run: ./gradlew :androidApp:assembleFullDebug --stacktrace
+      - name: Configure runtime and optional release signing
+        id: config
+        shell: bash
+        env:
+          PROPERTIES_B64: ${{ secrets.NUVIO_LOCAL_PROPERTIES_BASE64 }}
+          KEYSTORE_B64: ${{ secrets.NUVIO_RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          touch local.properties
+          if [[ -n "$PROPERTIES_B64" ]]; then
+            printf '%s' "$PROPERTIES_B64" | base64 --decode > local.properties
+            sed -i -E '/^[[:space:]]*(sdk\.dir|NUVIO_RELEASE_STORE_FILE)[[:space:]]*=/d' local.properties
+          fi
+          if [[ -n "$PROPERTIES_B64" && -n "$KEYSTORE_B64" ]]; then
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/nuvio-release.jks"
+            printf '\nNUVIO_RELEASE_STORE_FILE=%s\n' "$RUNNER_TEMP/nuvio-release.jks" >> local.properties
+            for key in NUVIO_RELEASE_STORE_PASSWORD NUVIO_RELEASE_KEY_ALIAS NUVIO_RELEASE_KEY_PASSWORD; do
+              grep -Eq "^$key=.+" local.properties || { echo "Missing $key"; exit 1; }
+            done
+            echo 'signed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'signed=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build full APK
+        env:
+          SIGNED: ${{ steps.config.outputs.signed }}
+        run: |
+          if [[ "$SIGNED" == true ]]; then
+            ./gradlew :androidApp:assembleFullRelease --stacktrace
+          else
+            ./gradlew :androidApp:assembleFullDebug --stacktrace
+          fi
       - uses: actions/upload-artifact@v7
         with:
-          name: revival-android-full-debug
-          path: androidApp/build/outputs/apk/full/debug/*.apk
+          name: enhanced-beta-android
+          path: androidApp/build/outputs/apk/full/*/*.apk
           if-no-files-found: error
           retention-days: 14
   ios:
@@ -71,13 +103,52 @@ jobs:
           fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+      - name: Configure runtime properties
+        env:
+          PROPERTIES_B64: ${{ secrets.NUVIO_LOCAL_PROPERTIES_BASE64 }}
+        shell: bash
+        run: |
+          touch local.properties
+          if [[ -n "$PROPERTIES_B64" ]]; then
+            printf '%s' "$PROPERTIES_B64" | base64 --decode > local.properties
+            sed -i '' -E '/^[[:space:]]*(sdk\.dir|NUVIO_RELEASE_STORE_FILE)[[:space:]]*=/d' local.properties
+          fi
       - name: Prepare upstream iOS dependencies
         run: ./scripts/prepare-ios-dependencies.sh
       - name: Build unsigned IPA
         run: ./scripts/build-ios-ipa.sh
       - uses: actions/upload-artifact@v7
         with:
-          name: revival-ios-full-unsigned
+          name: enhanced-beta-ios
           path: build/ios-ipa/*.ipa
           if-no-files-found: error
           retention-days: 14
+  publish:
+    name: Publish Enhanced beta after both builds pass
+    needs: [android, ios]
+    if: needs.android.outputs.signed == 'true' && vars.ENHANCED_BETA_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: enhanced-beta-*
+          merge-multiple: true
+          path: release-assets
+      - name: Validate packages and publish prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find release-assets -type f -name '*.apk' -print)
+          mapfile -t ipas < <(find release-assets -type f -name '*.ipa' -print)
+          (( ${#apks[@]} > 0 && ${#ipas[@]} > 0 ))
+          tag="enhanced-beta-$GITHUB_RUN_NUMBER-${GITHUB_SHA:0:7}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; not overwriting it."
+            exit 0
+          fi
+          gh release create "$tag" "${apks[@]}" "${ipas[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "NuvioMobile Enhanced Beta $GITHUB_RUN_NUMBER" --notes "Automated beta build from commit $GITHUB_SHA. Android release APK; unsigned iOS IPA for sideloading. Beta software may be unstable."
