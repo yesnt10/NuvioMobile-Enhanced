@@ -2,12 +2,14 @@ name: Enhanced Beta CI
 on:
   push:
     branches: [revival]
+    paths-ignore:
+      - .github/workflows/legacy-feature-port.yml
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
   group: enhanced-revival-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   android:
     name: Full Android APK
@@ -71,7 +73,7 @@ jobs:
           retention-days: 14
   ios:
     name: Full unsigned iOS IPA
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 120
     env:
       IOS_CONFIGURATION: Release
@@ -124,15 +126,18 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   publish:
-    name: Publish Enhanced beta after both builds pass
+    name: Publish validated beta packages
     needs: [android, ios]
-    if: needs.android.outputs.signed == 'true' && vars.ENHANCED_BETA_PUBLISH == 'true'
+    if: ${{ always() && github.ref == 'refs/heads/revival' && vars.ENHANCED_BETA_PUBLISH != 'false' && (needs.android.result == 'success' || needs.ios.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      ANDROID_SIGNED: ${{ needs.android.outputs.signed }}
+      ANDROID_RESULT: ${{ needs.android.result }}
+      IOS_RESULT: ${{ needs.ios.result }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -143,12 +148,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t apks < <(find release-assets -type f -name '*.apk' -print)
-          mapfile -t ipas < <(find release-assets -type f -name '*.ipa' -print)
-          (( ${#apks[@]} > 0 && ${#ipas[@]} > 0 ))
+          mkdir -p verified-assets
+          if [[ "$ANDROID_RESULT" == success ]]; then
+            while IFS= read -r -d '' file; do
+              unzip -tq "$file"
+              kind=debug-preview
+              [[ "$ANDROID_SIGNED" != true ]] || kind=signed-release
+              cp "$file" "verified-assets/$kind-$(basename "$file")"
+            done < <(find release-assets -type f -name '*.apk' -print0)
+          fi
+          if [[ "$IOS_RESULT" == success ]]; then
+            while IFS= read -r -d '' file; do
+              unzip -tq "$file"
+              cp "$file" "verified-assets/unsigned-$(basename "$file")"
+            done < <(find release-assets -type f -name '*.ipa' -print0)
+          fi
+          shopt -s nullglob
+          assets=(verified-assets/*)
+          (( ${#assets[@]} > 0 ))
           tag="enhanced-beta-$GITHUB_RUN_NUMBER-${GITHUB_SHA:0:7}"
+          notes="Automated beta preview from commit $GITHUB_SHA. Android: $ANDROID_RESULT (release signing: $ANDROID_SIGNED). iOS: $IOS_RESULT. Debug APKs are test builds and may require reinstalling; unsigned IPAs require sideload signing. Failed platforms are omitted."
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release already exists; not overwriting it."
+            echo 'Release already exists; not overwriting it.'
             exit 0
           fi
-          gh release create "$tag" "${apks[@]}" "${ipas[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "NuvioMobile Enhanced Beta $GITHUB_RUN_NUMBER" --notes "Automated beta build from commit $GITHUB_SHA. Android release APK; unsigned iOS IPA for sideloading. Beta software may be unstable."
+          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "NuvioMobile Enhanced Beta $GITHUB_RUN_NUMBER" --notes "$notes"
