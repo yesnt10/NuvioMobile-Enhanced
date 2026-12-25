@@ -1,0 +1,69 @@
+name: Enhanced Revival CI
+on:
+  push:
+    branches: [revival]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: enhanced-revival-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  android:
+    name: Full Android debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Build full debug APK
+        run: ./gradlew :androidApp:assembleFullDebug --stacktrace
+      - uses: actions/upload-artifact@v7
+        with:
+          name: revival-android-full-debug
+          path: androidApp/build/outputs/apk/full/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+  ios:
+    name: Full unsigned iOS IPA
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      IOS_CONFIGURATION: Release
+      GRADLE_OPTS: -Dfile.encoding=UTF-8
+      KOTLIN_DAEMON_JVMARGS: -Xmx2048M
+      NUVIO_GRADLE_JVMARGS: -Xmx4608M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=768M
+      NUVIO_KOTLIN_NATIVE_JVMARGS: -Xmx4608M
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Select and inspect Xcode
+        run: |
+          if [ -d /Applications/Xcode_27.1.app ]; then
+            echo 'DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer' >> "$GITHUB_ENV"
+            export DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Prepare upstream iOS dependencies
+        run: ./scripts/prepare-ios-dependencies.sh
+      - name: Build unsigned IPA
+        run: ./scripts/build-ios-ipa.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: revival-ios-full-unsigned
+          path: build/ios-ipa/*.ipa
+          if-no-files-found: error
+          retention-days: 14
