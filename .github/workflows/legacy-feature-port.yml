@@ -1,0 +1,120 @@
+name: Port reviewed Legacy Features
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: legacy-port-revival
+  cancel-in-progress: false
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/revival'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Fetch exact revision and archived branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags origin refs/heads/revival refs/heads/legacy:refs/remotes/origin/legacy
+          # Work from the exact dispatch SHA, not a moving branch head.
+          git checkout --detach "$GITHUB_SHA"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git log --cherry-pick --right-only --no-merges --reverse --format='%h %s' HEAD...refs/remotes/origin/legacy > "$RUNNER_TEMP/remaining-legacy-commits.txt"
+          touch local.properties
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Port and compile features independently
+        id: port
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/legacy-port-report.md"
+          printf '# Legacy migration report
+
+| Feature | Result |
+| --- | --- |
+' > "$report"
+          port_group() {
+            local name="$1" base commit
+            shift
+            base=$(git rev-parse HEAD)
+            for commit in "$@"; do
+              if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/legacy; then
+                echo "Unverified legacy commit: $commit"; exit 1
+              fi
+              if git diff-tree --no-commit-id --name-only -r "$commit" | grep -E '(^[.]github/|(^|/)local[.]properties$|(^|/)store[.]json$|[.](jks|keystore)$)'; then
+                printf '| %s | Skipped: touches release configuration |
+' "$name" >> "$report"
+                git reset --hard "$base"
+                return 0
+              fi
+              if git merge-base --is-ancestor "$commit" HEAD; then continue; fi
+              if ! git cherry-pick -x --empty=drop "$commit"; then
+                git diff --name-only --diff-filter=U
+                git cherry-pick --abort || true
+                git reset --hard "$base"
+                printf '| %s | Conflict: manual adaptation required (%s) |
+' "$name" "${commit:0:7}" >> "$report"
+                return 0
+              fi
+            done
+            if [[ $(git rev-parse HEAD) == "$base" ]]; then
+              printf '| %s | Already present or no changes |
+' "$name" >> "$report"
+              return 0
+            fi
+            if ./gradlew :androidApp:assembleFullDebug --stacktrace > "$RUNNER_TEMP/port-build.log" 2>&1 && git diff --quiet && git diff --cached --quiet; then
+              printf '| %s | Applied; Android compilation passed |
+' "$name" >> "$report"
+            else
+              tail -n 100 "$RUNNER_TEMP/port-build.log"
+              git reset --hard "$base"
+              printf '| %s | Reverted locally: compile validation failed |
+' "$name" >> "$report"
+            fi
+          }
+          port_group "Live TV + EPG" b7cdb55f5ea5825d60821b699c1be2f9c75cc551 45b70bbfb2c47ca46c705a6b0cff9b9b604744b0 4716b0098e565e73b43385b1af2037a12d4cc455 fb69526de27273e230ffc8adfc3ae4ff921adc91 8b6d5447033a41767303c849d1134f55e1018120 17befa8ee4ce5ac149fe5fdea900c369221bb282 278f36bbe5a4b7592b9c8c6fa988c2f8928482fe 6b5011e066ed040df5f134420d5be51ee55a24c4 66107e4336c1a1a5c24fb1b5becef294bb01cec7 06a6debab6dad23719a312857a99b8387717294f
+          port_group "Library localization" 88e1dcacae6e37137c258cd607df266407b4c6ff
+          port_group "Trakt integration navigation" e8a74e7a6464df8e585b7c678a908e0fc0914aeb
+          port_group "Playback progress sync" 17609444c9229b56ea26de8cc671a001194be0a2
+          port_group "Timeline tap to seek" 98fba76172e8848c83ad82bed94ec2a99ca321a5
+          port_group "AI content assistant" 48cac0a9d0dd899db6db2470dbfc7e2df9859a77 f9f2cb96d261e881ba7bba1790c3dddb06bbe51d 16d29b4b438dd954a7880d94d1df155d9e2a5d2d 2d0a2f04669cd8d92a6084366caa9c3ddbe30680
+          port_group "Library release calendar" 991118e9da196fb8494a2e6b738c2c8ba6c41c14 c5c8c2fb89c6ecad632a8207f4872631bec31fb0 2f1127e56bfd48c6f03bd8bde4b31cc8a47de8e1 fd1cdbc432ec84343fdf67f06aed705a0dc33e75 80ddf9c883e24151df6a058f9607569efb677b89 06973fcf9de3fd370b1efc0678a6486ceb7bedc2 ee4cea86fa10b22ee1518354416d3a7588c40b74
+          port_group "Hero auto scroll preference" 0b53f47a67b2331a9f8ee88bd3ca46e63727e55f aa181e5a24611a76e37175e23dcda112bffc51fb
+          port_group "Premium home experience" 8b10cbf760036b9bd58649bbfa35abd829269411
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          if [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            echo 'No feature group could be safely ported.'
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+            git log --oneline "$GITHUB_SHA..HEAD"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: legacy-migration-report
+          path: |
+            ${{ runner.temp }}/legacy-port-report.md
+            ${{ runner.temp }}/remaining-legacy-commits.txt
+          if-no-files-found: warn
+      - name: Push only compiled feature groups and dispatch beta CI
+        if: steps.port.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git push origin HEAD:refs/heads/revival
+          gh workflow run enhanced-revival-ci.yml --ref revival --repo "$GITHUB_REPOSITORY"
