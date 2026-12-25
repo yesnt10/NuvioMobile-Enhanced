@@ -1,0 +1,66 @@
+name: Upstream Beta Sync
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: upstream-beta-sync
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/revival'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: NuvioMedia/NuvioMobile
+    steps:
+      - name: Find newest published upstream beta
+        id: beta
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=$(gh api --paginate --slurp "repos/$UPSTREAM/releases?per_page=100" | jq -r '[.[][] | select(.prerelease and (.draft|not) and (.tag_name|test("^v?[0-9]+[.][0-9]+[.][0-9]+-beta[.][0-9]+$")))] | sort_by(.published_at) | last | .tag_name // empty')
+          [[ "$tag" =~ ^v?[0-9]+[.][0-9]+[.][0-9]+-beta[.][0-9]+$ ]] || { echo 'No verified beta release found'; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Latest upstream beta: $tag"
+      - name: Merge upstream without overwriting Enhanced history
+        id: merge
+        shell: bash
+        env:
+          BETA_TAG: ${{ steps.beta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags origin refs/heads/revival
+          git checkout -b revival FETCH_HEAD
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$BETA_TAG:refs/upstream/latest-beta"
+          upstream_sha=$(git rev-parse 'refs/upstream/latest-beta^{commit}')
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo "Already integrated: $BETA_TAG ($upstream_sha)"
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git merge --no-ff --no-commit "$upstream_sha"; then
+            echo '::error::Upstream beta requires manual conflict resolution. Nothing was pushed.'
+            git diff --name-only --diff-filter=U
+            git merge --abort
+            exit 1
+          fi
+          # Retain reviewed fork automation; upstream workflow changes require manual review.
+          git restore --source=HEAD --staged --worktree -- .github/workflows
+          git commit -m "Merge upstream beta $BETA_TAG"
+          git push origin HEAD:refs/heads/revival
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+      - name: Start Enhanced beta build
+        if: steps.merge.outputs.changed == 'true'
+        run: gh workflow run enhanced-revival-ci.yml --ref revival --repo "$GITHUB_REPOSITORY"
