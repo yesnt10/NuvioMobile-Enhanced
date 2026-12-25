@@ -39,11 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           report="$RUNNER_TEMP/legacy-port-report.md"
-          printf '# Legacy migration report
-
-| Feature | Result |
-| --- | --- |
-' > "$report"
+          printf '# Legacy migration report\n\n| Feature | Result |\n| --- | --- |\n' > "$report"
           port_group() {
             local name="$1" base commit
             shift
@@ -53,8 +49,7 @@ jobs:
                 echo "Unverified legacy commit: $commit"; exit 1
               fi
               if git diff-tree --no-commit-id --name-only -r "$commit" | grep -E '(^[.]github/|(^|/)local[.]properties$|(^|/)store[.]json$|[.](jks|keystore)$)'; then
-                printf '| %s | Skipped: touches release configuration |
-' "$name" >> "$report"
+                printf '| %s | Skipped: touches release configuration |\n' "$name" >> "$report"
                 git reset --hard "$base"
                 return 0
               fi
@@ -63,24 +58,20 @@ jobs:
                 git diff --name-only --diff-filter=U
                 git cherry-pick --abort || true
                 git reset --hard "$base"
-                printf '| %s | Conflict: manual adaptation required (%s) |
-' "$name" "${commit:0:7}" >> "$report"
+                printf '| %s | Conflict: manual adaptation required (%s) |\n' "$name" "${commit:0:7}" >> "$report"
                 return 0
               fi
             done
             if [[ $(git rev-parse HEAD) == "$base" ]]; then
-              printf '| %s | Already present or no changes |
-' "$name" >> "$report"
+              printf '| %s | Already present or no changes |\n' "$name" >> "$report"
               return 0
             fi
             if ./gradlew :androidApp:assembleFullDebug --stacktrace > "$RUNNER_TEMP/port-build.log" 2>&1 && git diff --quiet && git diff --cached --quiet; then
-              printf '| %s | Applied; Android compilation passed |
-' "$name" >> "$report"
+              printf '| %s | Applied; Android compilation passed |\n' "$name" >> "$report"
             else
               tail -n 100 "$RUNNER_TEMP/port-build.log"
               git reset --hard "$base"
-              printf '| %s | Reverted locally: compile validation failed |
-' "$name" >> "$report"
+              printf '| %s | Reverted locally: compile validation failed |\n' "$name" >> "$report"
             fi
           }
           port_group "Live TV + EPG" b7cdb55f5ea5825d60821b699c1be2f9c75cc551 45b70bbfb2c47ca46c705a6b0cff9b9b604744b0 4716b0098e565e73b43385b1af2037a12d4cc455 fb69526de27273e230ffc8adfc3ae4ff921adc91 8b6d5447033a41767303c849d1134f55e1018120 17befa8ee4ce5ac149fe5fdea900c369221bb282 278f36bbe5a4b7592b9c8c6fa988c2f8928482fe 6b5011e066ed040df5f134420d5be51ee55a24c4 66107e4336c1a1a5c24fb1b5becef294bb01cec7 06a6debab6dad23719a312857a99b8387717294f
