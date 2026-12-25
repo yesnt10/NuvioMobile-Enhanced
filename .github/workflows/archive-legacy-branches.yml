@@ -1,0 +1,29 @@
+name: Archive legacy branch tips
+on:
+  push:
+    branches: [enhanced]
+    paths: ['.github/workflows/archive-legacy-branches.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Save and verify immutable recovery refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          for branch in cmp-rewrite windows web-experimental main desktop copilot/refactor-project-structure cmp-master; do
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq '.object.sha')
+            tag="archive/2026-12-25/$branch"
+            if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$sha" >/dev/null
+            fi
+            saved=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha')
+            test "$saved" = "$sha"
+            echo "Verified: $branch -> $tag ($saved)" >> "$GITHUB_STEP_SUMMARY"
+          done
