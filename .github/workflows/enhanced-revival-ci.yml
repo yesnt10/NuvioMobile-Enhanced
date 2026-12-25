@@ -14,9 +14,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - name: Fetch exact commit without initializing submodules
+        run: |
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if git ls-files --stage libass-android | grep -q '^160000 ' && ! git config -f .gitmodules --get submodule.libass-android.url >/dev/null; then
+            git update-index --force-remove -- libass-android
+          fi
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -41,9 +48,16 @@ jobs:
       NUVIO_GRADLE_JVMARGS: -Xmx4608M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=768M
       NUVIO_KOTLIN_NATIVE_JVMARGS: -Xmx4608M
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - name: Fetch exact commit without initializing submodules
+        run: |
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if git ls-files --stage libass-android | grep -q '^160000 ' && ! git config -f .gitmodules --get submodule.libass-android.url >/dev/null; then
+            git update-index --force-remove -- libass-android
+          fi
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
