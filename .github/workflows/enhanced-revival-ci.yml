@@ -54,6 +54,67 @@ jobs:
               grep -Eq "^$key=.+" local.properties || { echo "Missing $key"; exit 1; }
             done
           fi
+      - name: Configure API client properties (Android and iOS)
+        shell: bash
+        env:
+          NUVIO_SUPABASE_URL: ${{ vars.NUVIO_SUPABASE_URL }}
+          NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_SUPABASE_ANON_KEY }}
+          NUVIO_SUPABASE_FALLBACK_URL: ${{ vars.NUVIO_SUPABASE_FALLBACK_URL }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TRAKT_CLIENT_SECRET: ${{ secrets.TRAKT_CLIENT_SECRET }}
+          TRAKT_REDIRECT_URI: ${{ vars.TRAKT_REDIRECT_URI }}
+          SIMKL_CLIENT_ID: ${{ secrets.SIMKL_CLIENT_ID }}
+          SIMKL_REDIRECT_URI: ${{ vars.SIMKL_REDIRECT_URI }}
+          SIMKL_APP_NAME: ${{ vars.SIMKL_APP_NAME }}
+          MDBLIST_CLIENT_ID: ${{ secrets.MDBLIST_CLIENT_ID }}
+          INTRODB_API_URL: ${{ vars.INTRODB_API_URL }}
+          IMDB_RATINGS_API_BASE_URL: ${{ vars.IMDB_RATINGS_API_BASE_URL }}
+          PREMIUMIZE_CLIENT_ID: ${{ secrets.PREMIUMIZE_CLIENT_ID }}
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          CONTRIBUTIONS_URL: ${{ vars.CONTRIBUTIONS_URL }}
+          SUPPORTERS_WALL_URL: ${{ vars.SUPPORTERS_WALL_URL }}
+          DONATIONS_BASE_URL: ${{ vars.DONATIONS_BASE_URL }}
+          DONATIONS_DONATE_URL: ${{ vars.DONATIONS_DONATE_URL }}
+          REQUIRE_API_CONFIG: ${{ vars.NUVIO_REQUIRE_API_CONFIG }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          
+          # Embedded in distributed binaries: use authorized client configuration only.
+          # Never use service-role keys, personal tokens, or privileged backend credentials.
+          fields = ["NUVIO_SUPABASE_URL","NUVIO_SUPABASE_ANON_KEY","NUVIO_SUPABASE_FALLBACK_URL","TMDB_API_KEY","TRAKT_CLIENT_ID","TRAKT_CLIENT_SECRET","TRAKT_REDIRECT_URI","SIMKL_CLIENT_ID","SIMKL_REDIRECT_URI","SIMKL_APP_NAME","MDBLIST_CLIENT_ID","INTRODB_API_URL","IMDB_RATINGS_API_BASE_URL","PREMIUMIZE_CLIENT_ID","SENTRY_DSN","CONTRIBUTIONS_URL","SUPPORTERS_WALL_URL","DONATIONS_BASE_URL","DONATIONS_DONATE_URL"]
+          required = {
+              "NUVIO_SUPABASE_URL", "NUVIO_SUPABASE_ANON_KEY", "TMDB_API_KEY",
+              "TRAKT_CLIENT_ID", "TRAKT_CLIENT_SECRET", "SIMKL_CLIENT_ID",
+              "MDBLIST_CLIENT_ID", "INTRODB_API_URL", "IMDB_RATINGS_API_BASE_URL",
+              "PREMIUMIZE_CLIENT_ID",
+          }
+          missing = []
+          values = {}
+          for name in fields:
+              value = os.environ.get(name, "").strip()
+              if not value:
+                  if name in required:
+                      missing.append(name)
+                  continue
+              # The upstream generator interpolates raw property values in Kotlin strings.
+              if any(not 32 <= ord(c) <= 126 or ord(c) in (34, 36, 92) for c in value):
+                  raise SystemExit(f"Unsupported character in {name}; value not logged.")
+              values[name] = value
+          if missing:
+              print("::warning::Unset API configuration: " + ", ".join(missing))
+              if os.environ.get("REQUIRE_API_CONFIG", "").lower() == "true":
+                  raise SystemExit("Required API settings are missing; refusing to build.")
+          with Path("local.properties").open("a", encoding="utf-8") as out:
+              for name, value in values.items():
+                  out.write(f"\n{name}={value}\n")
+          print(f"Configured {len(values)} client properties; values not logged.")
+          PY
+          chmod 600 local.properties
       - name: Build full release APKs only
         run: ./gradlew :androidApp:assembleFullRelease --stacktrace
       - name: Verify all four signed release APKs
@@ -119,16 +180,67 @@ jobs:
           test "$(uname -m)" = arm64
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-      - name: Configure runtime properties
-        env:
-          PROPERTIES_B64: ${{ secrets.NUVIO_LOCAL_PROPERTIES_BASE64 }}
+      - name: Configure API client properties (Android and iOS)
         shell: bash
+        env:
+          NUVIO_SUPABASE_URL: ${{ vars.NUVIO_SUPABASE_URL }}
+          NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_SUPABASE_ANON_KEY }}
+          NUVIO_SUPABASE_FALLBACK_URL: ${{ vars.NUVIO_SUPABASE_FALLBACK_URL }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TRAKT_CLIENT_ID: ${{ secrets.TRAKT_CLIENT_ID }}
+          TRAKT_CLIENT_SECRET: ${{ secrets.TRAKT_CLIENT_SECRET }}
+          TRAKT_REDIRECT_URI: ${{ vars.TRAKT_REDIRECT_URI }}
+          SIMKL_CLIENT_ID: ${{ secrets.SIMKL_CLIENT_ID }}
+          SIMKL_REDIRECT_URI: ${{ vars.SIMKL_REDIRECT_URI }}
+          SIMKL_APP_NAME: ${{ vars.SIMKL_APP_NAME }}
+          MDBLIST_CLIENT_ID: ${{ secrets.MDBLIST_CLIENT_ID }}
+          INTRODB_API_URL: ${{ vars.INTRODB_API_URL }}
+          IMDB_RATINGS_API_BASE_URL: ${{ vars.IMDB_RATINGS_API_BASE_URL }}
+          PREMIUMIZE_CLIENT_ID: ${{ secrets.PREMIUMIZE_CLIENT_ID }}
+          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+          CONTRIBUTIONS_URL: ${{ vars.CONTRIBUTIONS_URL }}
+          SUPPORTERS_WALL_URL: ${{ vars.SUPPORTERS_WALL_URL }}
+          DONATIONS_BASE_URL: ${{ vars.DONATIONS_BASE_URL }}
+          DONATIONS_DONATE_URL: ${{ vars.DONATIONS_DONATE_URL }}
+          REQUIRE_API_CONFIG: ${{ vars.NUVIO_REQUIRE_API_CONFIG }}
         run: |
-          touch local.properties
-          if [[ -n "$PROPERTIES_B64" ]]; then
-            printf '%s' "$PROPERTIES_B64" | base64 --decode > local.properties
-            sed -i '' -E '/^[[:space:]]*(sdk\.dir|NUVIO_RELEASE_STORE_FILE)[[:space:]]*=/d' local.properties
-          fi
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          
+          # Embedded in distributed binaries: use authorized client configuration only.
+          # Never use service-role keys, personal tokens, or privileged backend credentials.
+          fields = ["NUVIO_SUPABASE_URL","NUVIO_SUPABASE_ANON_KEY","NUVIO_SUPABASE_FALLBACK_URL","TMDB_API_KEY","TRAKT_CLIENT_ID","TRAKT_CLIENT_SECRET","TRAKT_REDIRECT_URI","SIMKL_CLIENT_ID","SIMKL_REDIRECT_URI","SIMKL_APP_NAME","MDBLIST_CLIENT_ID","INTRODB_API_URL","IMDB_RATINGS_API_BASE_URL","PREMIUMIZE_CLIENT_ID","SENTRY_DSN","CONTRIBUTIONS_URL","SUPPORTERS_WALL_URL","DONATIONS_BASE_URL","DONATIONS_DONATE_URL"]
+          required = {
+              "NUVIO_SUPABASE_URL", "NUVIO_SUPABASE_ANON_KEY", "TMDB_API_KEY",
+              "TRAKT_CLIENT_ID", "TRAKT_CLIENT_SECRET", "SIMKL_CLIENT_ID",
+              "MDBLIST_CLIENT_ID", "INTRODB_API_URL", "IMDB_RATINGS_API_BASE_URL",
+              "PREMIUMIZE_CLIENT_ID",
+          }
+          missing = []
+          values = {}
+          for name in fields:
+              value = os.environ.get(name, "").strip()
+              if not value:
+                  if name in required:
+                      missing.append(name)
+                  continue
+              # The upstream generator interpolates raw property values in Kotlin strings.
+              if any(not 32 <= ord(c) <= 126 or ord(c) in (34, 36, 92) for c in value):
+                  raise SystemExit(f"Unsupported character in {name}; value not logged.")
+              values[name] = value
+          if missing:
+              print("::warning::Unset API configuration: " + ", ".join(missing))
+              if os.environ.get("REQUIRE_API_CONFIG", "").lower() == "true":
+                  raise SystemExit("Required API settings are missing; refusing to build.")
+          with Path("local.properties").open("a", encoding="utf-8") as out:
+              for name, value in values.items():
+                  out.write(f"\n{name}={value}\n")
+          print(f"Configured {len(values)} client properties; values not logged.")
+          PY
+          chmod 600 local.properties
       - name: Prepare upstream iOS dependencies
         run: ./scripts/prepare-ios-dependencies.sh
       - name: Build unsigned IPA
