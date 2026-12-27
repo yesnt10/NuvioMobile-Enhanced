@@ -139,12 +139,12 @@ jobs:
           retention-days: 14
   ios:
     name: Full unsigned iOS IPA
-    runs-on: macos-26
-    timeout-minutes: 360
+    runs-on: xcode-27
+    timeout-minutes: 50
     env:
       IOS_CONFIGURATION: Release
       GRADLE_OPTS: -Dfile.encoding=UTF-8
-      KOTLIN_DAEMON_JVMARGS: -Xmx2048M
+      KOTLIN_DAEMON_JVMARGS: -Xmx1024M
       NUVIO_GRADLE_JVMARGS: -Xmx4608M -Dfile.encoding=UTF-8 -XX:MaxMetaspaceSize=768M
       NUVIO_KOTLIN_NATIVE_JVMARGS: -Xmx4608M
     steps:
@@ -163,13 +163,47 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v6
-      - name: Cache Kotlin Native
+      - name: Cache Kotlin Native for recurring releases
         uses: actions/cache@v5
         with:
           path: ~/.konan
-          key: konan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          key: konan-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/libs.versions.toml') }}-${{ github.sha }}
           restore-keys: |
-            konan-${{ runner.os }}-${{ runner.arch }}-
+            konan-release-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/libs.versions.toml') }}-
+            konan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/libs.versions.toml') }}
+      - name: Enforce macOS CI memory budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Project defaults assume a workstation (12/16 GB heap). The standard ARM64 runner has 7 GB RAM.
+          # Set actual Gradle property files, not just ORG_GRADLE_PROJECT environment variables.
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+
+          settings = {
+              "org.gradle.jvmargs": os.environ["NUVIO_GRADLE_JVMARGS"],
+              "kotlin.native.jvmArgs": os.environ["NUVIO_KOTLIN_NATIVE_JVMARGS"],
+              "kotlin.daemon.jvmargs": os.environ["KOTLIN_DAEMON_JVMARGS"],
+              "org.gradle.workers.max": "2",
+              "org.gradle.parallel": "false",
+              "org.gradle.caching": "true",
+          }
+          gradle_home = Path(os.environ.get("GRADLE_USER_HOME") or Path.home() / ".gradle")
+          paths = (Path("gradle.properties"), gradle_home / "gradle.properties")
+          for path in paths:
+              path.parent.mkdir(parents=True, exist_ok=True)
+              lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+              lines = [line for line in lines if not any(re.match(r"^\s*" + re.escape(key) + r"\s*[=:]", line) for key in settings)]
+              lines += [f"{key}={value}" for key, value in settings.items()]
+              path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          for key, value in settings.items():
+              print(f"CI {key}={value}")
+          PY
+          sysctl -n hw.memsize
+          sysctl -n hw.ncpu
+          ./gradlew --stop
       - name: Select and inspect Xcode
         run: |
           if [ -d /Applications/Xcode_27.1.app ]; then
@@ -244,6 +278,7 @@ jobs:
       - name: Prepare upstream iOS dependencies
         run: ./scripts/prepare-ios-dependencies.sh
       - name: Build unsigned IPA
+        timeout-minutes: 40
         shell: bash
         run: |
           (
@@ -266,6 +301,7 @@ jobs:
         with:
           name: enhanced-beta-ios
           path: build/ios-ipa/*-full-release.ipa
+          compression-level: 0
           if-no-files-found: error
           retention-days: 14
   publish_android:
