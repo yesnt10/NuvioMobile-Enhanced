@@ -268,12 +268,12 @@ jobs:
           path: build/ios-ipa/*-full-release.ipa
           if-no-files-found: error
           retention-days: 14
-  publish:
-    name: Publish validated beta packages
-    needs: [android, ios]
+  publish_android:
+    name: Publish four APKs as separate release assets
+    needs: [android]
     if: ${{ success() && github.ref == 'refs/heads/revival' && vars.ENHANCED_BETA_PUBLISH != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     env:
@@ -281,31 +281,61 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: enhanced-beta-*
-          merge-multiple: true
+          name: enhanced-beta-android
           path: release-assets
-      - name: Validate packages and publish prerelease
+      - name: Publish validated APK files directly (no ZIP)
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p verified-assets
+          assets=()
           for abi in arm64-v8a armeabi-v7a x86 x86_64; do
             apk="release-assets/androidApp-full-$abi-release.apk"
             test -s "$apk"
             unzip -tq "$apk"
-            cp "$apk" verified-assets/
+            assets+=("$apk")
           done
+          test "${#assets[@]}" -eq 4
+          tag="enhanced-beta-$GITHUB_RUN_NUMBER-${GITHUB_SHA:0:7}"
+          notes="Automated beta from commit $GITHUB_SHA. Android APKs and iOS IPA are uploaded as individual assets when their builds succeed. The IPA requires sideload signing."
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "NuvioMobile Enhanced Beta $GITHUB_RUN_NUMBER" --notes "$notes"
+          fi
+          names="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          for apk in "${assets[@]}"; do
+            grep -Fxq "$(basename "$apk")" <<< "$names"
+          done
+  publish_ios:
+    name: Attach IPA as a separate release asset
+    needs: [ios, publish_android]
+    if: ${{ !cancelled() && needs.ios.result == 'success' && github.ref == 'refs/heads/revival' && vars.ENHANCED_BETA_PUBLISH != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: enhanced-beta-ios
+          path: release-assets
+      - name: Publish validated IPA file directly (no ZIP)
+        shell: bash
+        run: |
+          set -euo pipefail
           shopt -s nullglob
           ipas=(release-assets/*-full-release.ipa)
           test "${#ipas[@]}" -eq 1
+          test -s "${ipas[0]}"
           unzip -tq "${ipas[0]}"
-          cp "${ipas[0]}" verified-assets/
-          assets=(verified-assets/*)
-          test "${#assets[@]}" -eq 5
           tag="enhanced-beta-$GITHUB_RUN_NUMBER-${GITHUB_SHA:0:7}"
-          notes="Automated beta release from commit $GITHUB_SHA. Four signed Android full release APKs and one unsigned full release IPA. The IPA requires sideload signing."
+          notes="Automated beta from commit $GITHUB_SHA. Android APKs and iOS IPA are uploaded as individual assets when their builds succeed. The IPA requires sideload signing."
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo 'Release already exists; not overwriting it.'
-            exit 0
+            gh release upload "$tag" "${ipas[0]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" "${ipas[0]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "NuvioMobile Enhanced Beta $GITHUB_RUN_NUMBER" --notes "$notes"
           fi
-          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "NuvioMobile Enhanced Beta $GITHUB_RUN_NUMBER" --notes "$notes"
+          names="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          grep -Fxq "$(basename "${ipas[0]}")" <<< "$names"
