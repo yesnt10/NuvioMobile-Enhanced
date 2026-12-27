@@ -12,11 +12,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   android:
-    name: Full Android APK
+    name: Full Android release APKs
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    outputs:
-      signed: ${{ steps.config.outputs.signed }}
     steps:
       - name: Fetch exact commit without initializing submodules
         run: |
@@ -33,8 +31,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v6
-      - name: Configure runtime and optional release signing
-        id: config
+      - name: Configure required release signing
         shell: bash
         env:
           PROPERTIES_B64: ${{ secrets.NUVIO_LOCAL_PROPERTIES_BASE64 }}
@@ -46,35 +43,43 @@ jobs:
             printf '%s' "$PROPERTIES_B64" | base64 --decode > local.properties
             sed -i -E '/^[[:space:]]*(sdk\.dir|NUVIO_RELEASE_STORE_FILE)[[:space:]]*=/d' local.properties
           fi
+          if [[ -z "$PROPERTIES_B64" || -z "$KEYSTORE_B64" ]]; then
+            echo "Missing release signing secrets; no debug or unsigned Android APK will be produced." >&2
+            exit 1
+          fi
           if [[ -n "$PROPERTIES_B64" && -n "$KEYSTORE_B64" ]]; then
             printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/nuvio-release.jks"
             printf '\nNUVIO_RELEASE_STORE_FILE=%s\n' "$RUNNER_TEMP/nuvio-release.jks" >> local.properties
             for key in NUVIO_RELEASE_STORE_PASSWORD NUVIO_RELEASE_KEY_ALIAS NUVIO_RELEASE_KEY_PASSWORD; do
               grep -Eq "^$key=.+" local.properties || { echo "Missing $key"; exit 1; }
             done
-            echo 'signed=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'signed=false' >> "$GITHUB_OUTPUT"
           fi
-      - name: Build full APK
-        env:
-          SIGNED: ${{ steps.config.outputs.signed }}
+      - name: Build full release APKs only
+        run: ./gradlew :androidApp:assembleFullRelease --stacktrace
+      - name: Verify all four signed release APKs
+        shell: bash
         run: |
-          if [[ "$SIGNED" == true ]]; then
-            ./gradlew :androidApp:assembleFullRelease --stacktrace
-          else
-            ./gradlew :androidApp:assembleFullDebug --stacktrace
-          fi
+          set -euo pipefail
+          dir=androidApp/build/outputs/apk/full/release
+          signer="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -x "$signer"
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            apk="$dir/androidApp-full-$abi-release.apk"
+            test -s "$apk"
+            unzip -tq "$apk"
+            "$signer" verify --verbose "$apk"
+          done
+          test "$(find "$dir" -maxdepth 1 -type f -name "*.apk" | wc -l)" -eq 4
       - uses: actions/upload-artifact@v7
         with:
           name: enhanced-beta-android
-          path: androidApp/build/outputs/apk/full/*/*.apk
+          path: androidApp/build/outputs/apk/full/release/androidApp-full-*-release.apk
           if-no-files-found: error
           retention-days: 14
   ios:
     name: Full unsigned iOS IPA
-    runs-on: macos-15-intel
-    timeout-minutes: 120
+    runs-on: macos-26
+    timeout-minutes: 360
     env:
       IOS_CONFIGURATION: Release
       GRADLE_OPTS: -Dfile.encoding=UTF-8
@@ -97,12 +102,21 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v6
+      - name: Cache Kotlin Native
+        uses: actions/cache@v5
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            konan-${{ runner.os }}-${{ runner.arch }}-
       - name: Select and inspect Xcode
         run: |
           if [ -d /Applications/Xcode_27.1.app ]; then
             echo 'DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer' >> "$GITHUB_ENV"
             export DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer
           fi
+          uname -m
+          test "$(uname -m)" = arm64
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
       - name: Configure runtime properties
@@ -118,26 +132,40 @@ jobs:
       - name: Prepare upstream iOS dependencies
         run: ./scripts/prepare-ios-dependencies.sh
       - name: Build unsigned IPA
-        run: ./scripts/build-ios-ipa.sh
+        shell: bash
+        run: |
+          (
+            while sleep 60; do
+              echo "::group::Build resources $(date -u)"
+              uptime
+              vm_stat
+              ps -Ao pid,etime,%cpu,rss,command -r | head -n 12 || true
+              echo "::endgroup::"
+            done
+          ) &
+          monitor_pid=$!
+          trap 'kill "$monitor_pid" 2>/dev/null || true' EXIT
+          ./scripts/build-ios-ipa.sh
+          shopt -s nullglob
+          files=(build/ios-ipa/*-full-release.ipa)
+          test "${#files[@]}" -eq 1
+          unzip -tq "${files[0]}"
       - uses: actions/upload-artifact@v7
         with:
           name: enhanced-beta-ios
-          path: build/ios-ipa/*.ipa
+          path: build/ios-ipa/*-full-release.ipa
           if-no-files-found: error
           retention-days: 14
   publish:
     name: Publish validated beta packages
     needs: [android, ios]
-    if: ${{ always() && github.ref == 'refs/heads/revival' && vars.ENHANCED_BETA_PUBLISH != 'false' && (needs.android.result == 'success' || needs.ios.result == 'success') }}
+    if: ${{ success() && github.ref == 'refs/heads/revival' && vars.ENHANCED_BETA_PUBLISH != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      ANDROID_SIGNED: ${{ needs.android.outputs.signed }}
-      ANDROID_RESULT: ${{ needs.android.result }}
-      IOS_RESULT: ${{ needs.ios.result }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -149,25 +177,21 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p verified-assets
-          if [[ "$ANDROID_RESULT" == success ]]; then
-            while IFS= read -r -d '' file; do
-              unzip -tq "$file"
-              kind=debug-preview
-              [[ "$ANDROID_SIGNED" != true ]] || kind=signed-release
-              cp "$file" "verified-assets/$kind-$(basename "$file")"
-            done < <(find release-assets -type f -name '*.apk' -print0)
-          fi
-          if [[ "$IOS_RESULT" == success ]]; then
-            while IFS= read -r -d '' file; do
-              unzip -tq "$file"
-              cp "$file" "verified-assets/unsigned-$(basename "$file")"
-            done < <(find release-assets -type f -name '*.ipa' -print0)
-          fi
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            apk="release-assets/androidApp-full-$abi-release.apk"
+            test -s "$apk"
+            unzip -tq "$apk"
+            cp "$apk" verified-assets/
+          done
           shopt -s nullglob
+          ipas=(release-assets/*-full-release.ipa)
+          test "${#ipas[@]}" -eq 1
+          unzip -tq "${ipas[0]}"
+          cp "${ipas[0]}" verified-assets/
           assets=(verified-assets/*)
-          (( ${#assets[@]} > 0 ))
+          test "${#assets[@]}" -eq 5
           tag="enhanced-beta-$GITHUB_RUN_NUMBER-${GITHUB_SHA:0:7}"
-          notes="Automated beta preview from commit $GITHUB_SHA. Android: $ANDROID_RESULT (release signing: $ANDROID_SIGNED). iOS: $IOS_RESULT. Debug APKs are test builds and may require reinstalling; unsigned IPAs require sideload signing. Failed platforms are omitted."
+          notes="Automated beta release from commit $GITHUB_SHA. Four signed Android full release APKs and one unsigned full release IPA. The IPA requires sideload signing."
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo 'Release already exists; not overwriting it.'
             exit 0
